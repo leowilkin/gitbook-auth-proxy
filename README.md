@@ -97,6 +97,8 @@ set `SEED_ADMIN_SLACK_ID` to your slack user ID for initial bootstrap — this c
 | `/docs group add <name> channel` | admin, group admin | add everyone in this channel to a group |
 | `/docs group remove <name> @user` | admin, group admin | remove a user from a group |
 | `/docs group remove <name> channel` | admin, group admin | remove everyone in this channel from a group |
+| `/docs group link <name>` | admin, group admin | keep this channel in sync with a group: joins and leaves too (see [live channel sync](#live-channel-sync)) |
+| `/docs group unlink <name> [keep]` | admin, group admin | stop syncing this channel. `keep` keeps its current members in the group |
 | `/docs group list` | admin, group admin | show groups and member counts (group admins see only theirs) |
 | `/docs group list <name>` | admin, group admin | show members of a group |
 | `/docs group admin add <name> @user` | admin | make someone an admin of one group |
@@ -105,7 +107,7 @@ set `SEED_ADMIN_SLACK_ID` to your slack user ID for initial bootstrap — this c
 | `/docs admin add @user` | admin | grant global admin privileges |
 | `/docs admin remove @user` | admin | revoke global admin privileges |
 | `/docs admin list` | admin | show all global admins |
-| `/docs whitelist remove @user` | admin | revoke all access (whitelist entry, every group, and any group-admin rights) |
+| `/docs whitelist remove @user` | admin | revoke all access (whitelist entry, every group, and any group-admin rights). warns if a linked channel still lets them in |
 | `/docs whitelist remove channel` | admin | revoke access for everyone in this channel |
 | `/docs whitelist list` | admin | show legacy whitelist entries |
 
@@ -127,6 +129,47 @@ can't rename or delete the group, touch other groups, or make other admins. a
 person can admin several groups. being a group admin doesn't make you a member of
 the group. add them as a member too if they should see its content.
 
+## live channel sync
+
+link a slack channel to a group and the group follows the channel: everyone in
+it is added straight away, people who join later are added, and people who
+leave (or are removed) lose the group, and with it the docs if it was their
+last one.
+
+```
+/docs group link fulltime        # run inside #hq-fulltime
+/docs group unlink fulltime      # stop syncing; members only in via the channel drop out
+/docs group unlink fulltime keep # stop syncing; everyone in it now stays in the group
+```
+
+both take an optional `#channel` to act on another channel. admins and the
+group's group admins can link and unlink, from the slash command or the home
+tab. `/docs group list` and the home tab show each link and when it last
+synced, or what's wrong with it.
+
+- **invite the bot to the channel first.** slack only sends join/leave events
+  to apps in the channel, and private channels are invisible otherwise.
+- **public channels:** anyone in the workspace can join a public channel, so
+  linking one opens the docs to anyone who joins it. you get a warning when you
+  link one. private channels are safer.
+- **hand-added members stay put.** a group is the people added by hand plus
+  everyone in its linked channels. leaving a channel only removes someone who
+  isn't also in the group by hand or through another linked channel.
+- **linking takes over existing members.** when you link a channel, anyone
+  already in the group by hand who's also in the channel is handed over to it,
+  so they drop out when they leave. that's what turns an old one-off
+  `group add <name> channel` into a live sync. to keep someone in regardless,
+  `/docs group add <name> @user` after linking.
+- **removing someone who's in through a channel:** `group remove` and
+  `whitelist remove` can only take away what was added by hand. while they're
+  in a linked channel they stay in its group, and the reply says so. remove
+  them from the channel, or unlink it. `whitelist remove channel` refuses to
+  run in a linked channel for the same reason.
+- **missed events:** every linked channel is fully resynced on boot, every
+  `CHANNEL_SYNC_INTERVAL_MINUTES` (default 60), and when the bot is re-invited.
+  if slack errors or returns nobody, the resync changes nothing and records
+  the error, so a bad api call can't empty a group.
+
 ## app home (interactive UI)
 
 admins can manage everything from the bot's **Home tab** in slack instead of typing
@@ -144,10 +187,12 @@ to enable it in your slack app config (https://api.slack.com/apps):
    `https://yourapp.com/slack/interactivity`.
 3. **Event Subscriptions** → enable events, set request URL to
    `https://yourapp.com/slack/events` (slack will verify it with a challenge — the
-   service answers automatically), then subscribe to the bot event `app_home_opened`.
-4. **OAuth & Permissions** → ensure the bot has `conversations.members` access
-   (`channels:read` / `groups:read`) for channel sync; reinstall the app if you
-   changed scopes.
+   service answers automatically), then subscribe to the bot events
+   `app_home_opened`, plus `member_joined_channel`, `member_left_channel`,
+   `channel_left` and `group_left` for [live channel sync](#live-channel-sync).
+4. **OAuth & Permissions** → ensure the bot has `channels:read` and `groups:read`
+   (for `conversations.members`, `conversations.info` and the member events);
+   reinstall the app if you changed scopes.
 
 then open the bot from your slack sidebar → **Home** tab.
 
@@ -169,8 +214,10 @@ setup:
 3. on the section/page, set visibility to a condition like
    `visitor.claims.fulltime == true`.
 
-group membership is a snapshot — re-run `/docs group add <name> channel` to re-sync
-after people join or leave the channel. claims refresh on each login (JWTs last 2h).
+`/docs group add <name> channel` is a one-off copy. to keep the group in step as
+people join and leave, run `/docs group link fulltime` in the channel instead (see
+[live channel sync](#live-channel-sync)). claims refresh on each login (JWTs last
+2h), so someone who leaves keeps what their current JWT grants until it expires.
 
 ## env vars
 
@@ -185,3 +232,4 @@ after people join or leave the channel. claims refresh on each login (JWTs last 
 | `BASE_URL` | public URL of this service |
 | `PORT` | server port (default: 3000) |
 | `SEED_ADMIN_SLACK_ID` | initial admin slack ID (first boot only) |
+| `CHANNEL_SYNC_INTERVAL_MINUTES` | how often linked channels get a full resync (default: 60, `0` turns it off) |
