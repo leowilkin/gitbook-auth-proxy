@@ -116,9 +116,9 @@ set `SEED_ADMIN_SLACK_ID` to your slack user ID for initial bootstrap — this c
 from their last group takes their access away. existing whitelist entries still
 grant access until an admin removes them with `/docs whitelist remove`.
 
-group membership used to whitelist people too. anyone added to a group before
-this change still has a whitelist entry, so they keep site access even after
-leaving every group. check `/docs whitelist list` and clean it up if needed.
+group membership used to write a whitelist entry too. on boot, the service drops
+whitelist entries for anyone who's in a group (they still get in through the
+group), so the only entries left are for people who aren't in any group.
 
 ### group admins
 

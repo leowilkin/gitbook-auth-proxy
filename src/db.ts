@@ -61,6 +61,14 @@ db.exec(`
   SELECT DISTINCT group_name, 'backfill' FROM group_members;
 `);
 
+// access is granted by groups now. group membership used to also write a
+// whitelist row, which would keep someone's access after they leave their last
+// group. drop those rows: anyone in a group still gets in through the group,
+// and whitelist-only (legacy) entries are left alone. safe to run every boot.
+db.exec(`
+  DELETE FROM whitelist WHERE slack_id IN (SELECT slack_id FROM group_members);
+`);
+
 // legacy: the whitelist used to be the only way in. new access is granted by
 // groups only; existing whitelist rows still work until an admin removes them.
 export function isWhitelisted(slackId: string): boolean {

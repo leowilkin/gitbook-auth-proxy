@@ -523,11 +523,11 @@ home.post("/slack/interactivity", async (c) => {
       c.json({ response_action: "errors", errors: { [block]: msg } });
 
     if (!allowed(callbackId)) {
-      // first input block of every modal is "user" or "name"; either works
-      // as a place to show the error.
+      // show the error on whichever input block this modal has.
+      const block = ["user", "name", "group"].find((b) => b in values) || "user";
       return c.json({
         response_action: "errors",
-        errors: { [values.user ? "user" : "name"]: "you don't have permission to do that." },
+        errors: { [block]: "you don't have permission to do that." },
       });
     }
 
