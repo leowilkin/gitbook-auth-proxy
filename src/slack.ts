@@ -276,7 +276,7 @@ slack.post("/slack/command", async (c) => {
         "`/docs group add <name> channel` — add this channel to a group",
         "`/docs group list` — show groups",
         "`/docs group admin add <name> @user` — let someone manage one group",
-        "`/docs whitelist remove @user` — revoke all access (also removes from every group)",
+        "`/docs whitelist remove @user` — revoke all access (every group + group-admin roles)",
         "`/docs whitelist remove channel` — revoke everyone in this channel",
         "`/docs whitelist list` — show legacy whitelist entries",
         "`/docs admin add @user` — grant admin",
@@ -331,7 +331,7 @@ slack.post("/slack/command", async (c) => {
     return c.json({
       response_type: "ephemeral",
       text: ok
-        ? `revoked access for <@${targetId}> (removed from the whitelist and every group).`
+        ? `revoked access for <@${targetId}> (removed from the whitelist, every group, and any group-admin roles).`
         : `<@${targetId}> didn't have access.`,
     });
   }

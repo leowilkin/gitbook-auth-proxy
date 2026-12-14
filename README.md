@@ -105,7 +105,7 @@ set `SEED_ADMIN_SLACK_ID` to your slack user ID for initial bootstrap — this c
 | `/docs admin add @user` | admin | grant global admin privileges |
 | `/docs admin remove @user` | admin | revoke global admin privileges |
 | `/docs admin list` | admin | show all global admins |
-| `/docs whitelist remove @user` | admin | revoke all access (whitelist entry and every group) |
+| `/docs whitelist remove @user` | admin | revoke all access (whitelist entry, every group, and any group-admin rights) |
 | `/docs whitelist remove channel` | admin | revoke access for everyone in this channel |
 | `/docs whitelist list` | admin | show legacy whitelist entries |
 

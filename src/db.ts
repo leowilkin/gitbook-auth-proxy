@@ -94,11 +94,14 @@ export function addToWhitelist(slackId: string, addedBy: string): boolean {
 
 // revoking site access also strips all group memberships — a user who can't
 // reach the site shouldn't keep adaptive-content claims hanging around.
-// returns true if the user had any access (whitelist row or group membership).
+// full revocation also strips group-admin rights, otherwise a revoked group
+// admin could just add themselves back to their group.
+// returns true if the user had any access or group-admin rights.
 export const removeFromWhitelist = db.transaction((slackId: string): boolean => {
   const groups = db.prepare("DELETE FROM group_members WHERE slack_id = ?").run(slackId);
+  const gAdmins = db.prepare("DELETE FROM group_admins WHERE slack_id = ?").run(slackId);
   const result = db.prepare("DELETE FROM whitelist WHERE slack_id = ?").run(slackId);
-  return result.changes + groups.changes > 0;
+  return result.changes + groups.changes + gAdmins.changes > 0;
 }) as (slackId: string) => boolean;
 
 export function isAdmin(slackId: string): boolean {
