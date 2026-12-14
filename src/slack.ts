@@ -193,7 +193,10 @@ slack.post("/slack/command", async (c) => {
             const links = listLinksForGroup(g.group_name);
             const synced = links.length
               ? ` · synced from ${links
-                  .map((l) => `<#${l.channel_id}>${l.last_error ? " :warning:" : ""}`)
+                  .map(
+                    (l) =>
+                      `<#${l.channel_id}>${!l.active ? " :no_entry:" : l.last_error ? " :warning:" : ""}`,
+                  )
                   .join(", ")}`
               : "";
             return `• \`${g.group_name}\` — ${g.count} member${g.count === 1 ? "" : "s"}${synced}`;
@@ -207,7 +210,9 @@ slack.post("/slack/command", async (c) => {
       const links = listLinksForGroup(name);
       const syncLines = links.map(
         (l) =>
-          `_synced from <#${l.channel_id}>_${l.last_error ? ` — :warning: ${l.last_error}` : ""}`,
+          `_synced from <#${l.channel_id}>_${
+            l.last_error ? ` — ${l.active ? ":warning:" : ":no_entry:"} ${l.last_error}` : ""
+          }`,
       );
       if (members.length === 0) {
         return c.json({
@@ -228,14 +233,26 @@ slack.post("/slack/command", async (c) => {
     if ((action === "link" || action === "unlink") && rawName) {
       const name = normalizeGroupName(rawName);
       if (forbidden(name)) return forbiddenReply(name);
+      // anything besides a channel mention (and `keep` for unlink) means we
+      // couldn't read the channel, e.g. a plain #name when the slash command
+      // doesn't escape channels. refuse rather than fall back to this channel.
+      const words = groupTarget.replace(/<#[^>]*>/g, " ").split(/\s+/).filter(Boolean);
+      const keep = action === "unlink" && words.some((w) => w.toLowerCase() === "keep");
+      const unknown = words.filter((w) => !(action === "unlink" && w.toLowerCase() === "keep"));
+      if (unknown.length) {
+        return c.json({
+          response_type: "ephemeral",
+          text:
+            `i couldn't read \`${unknown.join(" ")}\` as a channel. pick it from the # autocomplete, ` +
+            `or run \`/docs group ${action} ${name}\` inside the channel.`,
+        });
+      }
       const channelId = parseChannelMention(groupTarget) || params.get("channel_id");
       if (!channelId) {
         return c.json({ response_type: "ephemeral", text: "couldn't determine the channel." });
       }
 
       if (action === "unlink") {
-        // ignore mentions so a channel called #keep doesn't count as the flag
-        const keep = /(^|\s)keep(\s|$)/i.test(groupTarget.replace(/<[^>]*>/g, " "));
         const n = unlinkChannel(name, channelId, keep, userId);
         if (n === null) {
           return c.json({
@@ -251,7 +268,7 @@ slack.post("/slack/command", async (c) => {
         });
       }
 
-      const check = await checkLinkable(channelId);
+      const check = await checkLinkable(channelId, { requireMember: admin ? undefined : userId });
       if (!check.ok) return c.json({ response_type: "ephemeral", text: check.error });
       // like `group add`, an admin can link to a group that doesn't exist yet.
       // (group admins only get here for groups they already admin.)

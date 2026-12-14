@@ -8,7 +8,10 @@
 //    whenever the bot is re-invited — the backstop for missed events
 //
 // a resync never treats a failed or suspicious slack response as "nobody's
-// here": it records the error and leaves the mirror alone.
+// here": it records the error and leaves the mirror alone. but a link can't
+// keep granting access on stale data forever: an archived channel stops
+// counting straight away, and one that hasn't synced for STALE_AFTER_HOURS
+// stops counting until a sync works again.
 
 import {
   getChannelMembers,
@@ -26,9 +29,14 @@ import {
   adoptPendingLinks,
   countManualOutsideChannel,
   recordChannelSync,
+  suspendChannel,
   linkChannel,
   channelLinksForUser,
 } from "./db.js";
+
+// how long a linked channel's last good member list is trusted while syncs
+// keep failing (deleted channel, bot removed from a private channel, …).
+const STALE_AFTER_HOURS = 24;
 
 // ---------------------------------------------------------------------------
 // per-channel ordering
@@ -61,6 +69,9 @@ const BOT_REMOVED =
   "i was removed from this channel, so joins and leaves aren't coming through. invite me back to keep it live.";
 const BOT_NOT_IN_CHANNEL =
   "i'm not in this channel, so joins and leaves only show up on the periodic resync. invite me to keep it live.";
+
+// the channel is archived: its members stop counting until it's unarchived.
+class ChannelArchived extends Error {}
 
 // turn a sync failure into something an admin can act on.
 export function describeSyncError(err: unknown): string {
@@ -106,7 +117,9 @@ export function syncChannel(channelId: string): Promise<SyncResult | null> {
     try {
       const info = await getConversationInfo(channelId);
       if (info.is_archived) {
-        throw new Error("the channel is archived, so syncing is paused");
+        throw new ChannelArchived(
+          "the channel is archived, so its members don't count toward the group until it's unarchived",
+        );
       }
       const botId = await getBotUserId();
       const raw = await getChannelMembers(channelId);
@@ -128,7 +141,12 @@ export function syncChannel(channelId: string): Promise<SyncResult | null> {
       });
       return { total: members.length, added, removed, adopted };
     } catch (err) {
-      recordChannelSync(channelId, { synced: false, error: describeSyncError(err) });
+      let error = describeSyncError(err);
+      const archived = err instanceof ChannelArchived;
+      if (suspendChannel(channelId, archived ? null : STALE_AFTER_HOURS) && !archived) {
+        error += `. no good sync in over ${STALE_AFTER_HOURS}h, so its members don't count toward the group until one works`;
+      }
+      recordChannelSync(channelId, { synced: false, error });
       throw err;
     }
   });
@@ -159,9 +177,11 @@ export async function syncAllChannels(): Promise<void> {
 // start the background resync: once shortly after boot, then on an interval.
 export function startChannelSync(intervalMinutes: number): void {
   getBotUserId().catch((err) => console.error("auth.test failed:", describeSyncError(err)));
-  if (intervalMinutes <= 0) return;
+  // always catch up on what happened while we were down
   setTimeout(() => void syncAllChannels(), 15_000);
-  setInterval(() => void syncAllChannels(), intervalMinutes * 60_000);
+  if (intervalMinutes > 0) {
+    setInterval(() => void syncAllChannels(), intervalMinutes * 60_000);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,8 +194,13 @@ export type LinkCheck =
 
 // can this conversation be linked? the bot has to be in it: slack only sends
 // member_joined_channel to apps that are members, and private channels are
-// invisible otherwise.
-export async function checkLinkable(channelId: string): Promise<LinkCheck> {
+// invisible otherwise. pass requireMember for anyone who isn't a global
+// admin: linking a private channel would show them who's in it, so they have
+// to be in it themselves. (public channel members are visible to everyone.)
+export async function checkLinkable(
+  channelId: string,
+  opts: { requireMember?: string } = {},
+): Promise<LinkCheck> {
   let info;
   try {
     info = await getConversationInfo(channelId);
@@ -192,6 +217,15 @@ export async function checkLinkable(channelId: string): Promise<LinkCheck> {
       ok: false,
       error: "invite the docs bot to that channel first, so it hears when people join or leave.",
     };
+  }
+  if (info.is_private && opts.requireMember) {
+    try {
+      if (!(await getChannelMembers(channelId)).includes(opts.requireMember)) {
+        return { ok: false, error: "you can only link a private channel you're in." };
+      }
+    } catch (err) {
+      return { ok: false, error: `couldn't check that channel's members: ${describeSyncError(err)}.` };
+    }
   }
   return { ok: true, name: info.name || channelId, isPrivate: !!info.is_private };
 }

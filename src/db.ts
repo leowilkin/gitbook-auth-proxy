@@ -70,11 +70,15 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS group_channels_by_channel ON group_channels (channel_id);
 
   -- one row per linked channel: its name (for plain-text ui) and sync health.
+  -- active = 0 means its members don't count toward any group right now: the
+  -- channel is archived, or it hasn't synced for too long to trust the mirror
+  -- (see suspendChannel). a successful sync turns it back on.
   CREATE TABLE IF NOT EXISTS synced_channels (
     channel_id TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
     last_synced_at TEXT,
-    last_error TEXT
+    last_error TEXT,
+    active INTEGER NOT NULL DEFAULT 1
   );
 
   -- mirror of who's in each linked channel, kept current by slack's
@@ -87,8 +91,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS channel_members_by_user ON channel_members (slack_id);
 
   -- who's actually in each group: people added by hand (group_members) plus
-  -- everyone in a channel linked to it. access and claims read this, so
-  -- leaving a linked channel takes the group away unless they were also
+  -- everyone in an active channel linked to it. access and claims read this,
+  -- so leaving a linked channel takes the group away unless they were also
   -- added by hand, and being in two linked channels needs leaving both.
   DROP VIEW IF EXISTS effective_group_members;
   CREATE VIEW effective_group_members AS
@@ -96,6 +100,7 @@ db.exec(`
     UNION
     SELECT cm.slack_id, gc.group_name
     FROM group_channels gc
+    JOIN synced_channels sc ON sc.channel_id = gc.channel_id AND sc.active = 1
     JOIN channel_members cm ON cm.channel_id = gc.channel_id;
 `);
 
@@ -315,11 +320,13 @@ export interface ChannelLink {
   added_at: string;
   last_synced_at: string | null;
   last_error: string | null;
+  active: number; // 0: its members don't count right now (see synced_channels)
 }
 
 const LINK_SELECT = `
   SELECT gc.group_name, gc.channel_id, gc.added_by, gc.added_at,
-         COALESCE(sc.name, '') AS channel_name, sc.last_synced_at, sc.last_error
+         COALESCE(sc.name, '') AS channel_name, sc.last_synced_at, sc.last_error,
+         COALESCE(sc.active, 1) AS active
   FROM group_channels gc
   LEFT JOIN synced_channels sc ON sc.channel_id = gc.channel_id`;
 
@@ -493,7 +500,8 @@ export function countManualOutsideChannel(groupName: string, channelId: string):
 }
 
 // record how a channel's last sync went. a successful sync may still carry a
-// warning (e.g. the bot isn't in the channel, so live updates won't arrive).
+// warning (e.g. the bot isn't in the channel, so live updates won't arrive),
+// and turns the channel's membership back on if it was suspended.
 export function recordChannelSync(
   channelId: string,
   result: { synced: boolean; error: string | null; name?: string },
@@ -501,7 +509,7 @@ export function recordChannelSync(
   if (result.synced) {
     db.prepare(
       `UPDATE synced_channels SET last_synced_at = datetime('now'), last_error = ?,
-       name = COALESCE(?, name) WHERE channel_id = ?`,
+       name = COALESCE(?, name), active = 1 WHERE channel_id = ?`,
     ).run(result.error, result.name ?? null, channelId);
   } else {
     db.prepare("UPDATE synced_channels SET last_error = ? WHERE channel_id = ?").run(
@@ -509,6 +517,24 @@ export function recordChannelSync(
       channelId,
     );
   }
+}
+
+// stop counting a channel's members toward its groups: always when
+// staleHours is null, otherwise only if it hasn't synced successfully in that
+// long. returns true if the channel is (now) suspended.
+export function suspendChannel(channelId: string, staleHours: number | null): boolean {
+  if (staleHours === null) {
+    db.prepare("UPDATE synced_channels SET active = 0 WHERE channel_id = ?").run(channelId);
+  } else {
+    db.prepare(
+      `UPDATE synced_channels SET active = 0 WHERE channel_id = ?
+       AND (last_synced_at IS NULL OR last_synced_at < datetime('now', ?))`,
+    ).run(channelId, `-${staleHours} hours`);
+  }
+  const row = db.prepare("SELECT active FROM synced_channels WHERE channel_id = ?").get(channelId) as
+    | { active: number }
+    | undefined;
+  return row?.active === 0;
 }
 
 // linked channels through which this person is in the group.

@@ -142,10 +142,13 @@ last one.
 /docs group unlink fulltime keep # stop syncing; everyone in it now stays in the group
 ```
 
-both take an optional `#channel` to act on another channel. admins and the
-group's group admins can link and unlink, from the slash command or the home
-tab. `/docs group list` and the home tab show each link and when it last
-synced, or what's wrong with it.
+both take an optional `#channel` to act on another channel. that needs
+**Escape channels, users, and links sent to your app** turned on for the
+`/docs` command in your slack app settings; without it the command refuses
+rather than guess. admins and the group's group admins can link and unlink,
+from the slash command or the home tab (group admins can only link private
+channels they're in). `/docs group list` and the home tab show each link and
+when it last synced, or what's wrong with it.
 
 - **invite the bot to the channel first.** slack only sends join/leave events
   to apps in the channel, and private channels are invisible otherwise.
@@ -169,6 +172,14 @@ synced, or what's wrong with it.
   `CHANNEL_SYNC_INTERVAL_MINUTES` (default 60), and when the bot is re-invited.
   if slack errors or returns nobody, the resync changes nothing and records
   the error, so a bad api call can't empty a group.
+- **dead links stop granting access.** an archived channel's members stop
+  counting toward the group straight away (unarchiving brings them back on the
+  next sync). a channel that keeps failing to sync (deleted, or the bot was
+  removed from a private channel) keeps its last known members for 24 hours,
+  then stops counting until a sync works again. both show as :no_entry: on the
+  link.
+- **leavers keep their current session.** claims are signed into the docs JWT
+  at login, so someone who leaves keeps what it grants until it expires (2h).
 
 ## app home (interactive UI)
 
@@ -232,4 +243,4 @@ people join and leave, run `/docs group link fulltime` in the channel instead (s
 | `BASE_URL` | public URL of this service |
 | `PORT` | server port (default: 3000) |
 | `SEED_ADMIN_SLACK_ID` | initial admin slack ID (first boot only) |
-| `CHANNEL_SYNC_INTERVAL_MINUTES` | how often linked channels get a full resync (default: 60, `0` turns it off) |
+| `CHANNEL_SYNC_INTERVAL_MINUTES` | how often linked channels get a full resync (default: 60, `0` turns off the periodic one; boot still resyncs) |

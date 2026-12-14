@@ -286,6 +286,7 @@ function button(text: string, action_id: string, style?: "primary" | "danger") {
 
 // "synced 5 minutes ago", a warning, or "syncing…" before the first sync.
 function syncStatus(l: ChannelLink): string {
+  if (!l.active) return `:no_entry: ${l.last_error || "not counting toward the group right now"}`;
   if (l.last_error) return `:warning: ${l.last_error}`;
   if (!l.last_synced_at) return "syncing…";
   // sqlite's datetime('now') is utc without a zone marker
@@ -511,7 +512,8 @@ function linkChannelModal(names: string[]) {
           type: "mrkdwn",
           text:
             "everyone in the channel joins the group now, and from then on people who join or leave " +
-            "the channel join or leave the group too. invite the docs bot to the channel first.",
+            "the channel join or leave the group too. anyone already in the group by hand who's in the " +
+            "channel is handed over to it, so they'll drop out if they leave. invite the docs bot to the channel first.",
         },
       },
       groupSelect("group", "Group", names),
@@ -828,7 +830,7 @@ home.post("/slack/interactivity", async (c) => {
         }
         const channelId: string | undefined = values.channel?.channel?.selected_conversation;
         if (!channelId) return err("channel", "pick a channel.");
-        const check = await checkLinkable(channelId);
+        const check = await checkLinkable(channelId, { requireMember: admin ? undefined : viewerId });
         if (!check.ok) return err("channel", check.error);
         // the first sync can outlast slack's 3s submission window, so run it
         // in the background and refresh the home tab when it's done.
