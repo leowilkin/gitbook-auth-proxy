@@ -3,7 +3,17 @@ import {
   verifySlackSignature,
   getChannelMembers,
   parseUserMention,
+  parseChannelMention,
+  postToResponseUrl,
 } from "./slackUtil.js";
+import {
+  checkLinkable,
+  linkAndSync,
+  describeLinkReport,
+  describeSyncError,
+  linkedAccessWarning,
+  channelList,
+} from "./channelSync.js";
 import {
   isAdmin,
   addAdmin,
@@ -23,6 +33,12 @@ import {
   addGroupAdmin,
   removeGroupAdmin,
   listGroupAdmins,
+  createGroup,
+  isManualMember,
+  linkedChannelsFor,
+  getLinkedGroups,
+  listLinksForGroup,
+  unlinkChannel,
 } from "./db.js";
 
 const WHITELIST_ADD_DEPRECATED =
@@ -62,13 +78,17 @@ slack.post("/slack/command", async (c) => {
   const action = parts[1]?.toLowerCase(); // "add", "remove", "list" (or "admin" under group)
   const rest = parts.slice(2).join(" ");
 
-  if (!admin && !(group === "group" && ["add", "remove", "list"].includes(action))) {
+  if (
+    !admin &&
+    !(group === "group" && ["add", "remove", "list", "link", "unlink"].includes(action))
+  ) {
     return c.json({
       response_type: "ephemeral",
       text: [
         `you're a group admin for ${managedGroups.map((g) => `\`${g}\``).join(", ")}. you can run:`,
         "`/docs group add <name> @user` · `/docs group add <name> channel`",
         "`/docs group remove <name> @user` · `/docs group remove <name> channel`",
+        "`/docs group link <name>` · `/docs group unlink <name> [keep]` — live-sync this channel",
         "`/docs group list` · `/docs group list <name>`",
       ].join("\n"),
     });
@@ -169,32 +189,140 @@ slack.post("/slack/command", async (c) => {
           return c.json({ response_type: "ephemeral", text: "no groups defined yet." });
         }
         const formatted = groups
-          .map((g) => `• \`${g.group_name}\` — ${g.count} member${g.count === 1 ? "" : "s"}`)
+          .map((g) => {
+            const links = listLinksForGroup(g.group_name);
+            const synced = links.length
+              ? ` · synced from ${links
+                  .map(
+                    (l) =>
+                      `<#${l.channel_id}>${!l.active ? " :no_entry:" : l.last_error ? " :warning:" : ""}`,
+                  )
+                  .join(", ")}`
+              : "";
+            return `• \`${g.group_name}\` — ${g.count} member${g.count === 1 ? "" : "s"}${synced}`;
+          })
           .join("\n");
         return c.json({ response_type: "ephemeral", text: `*groups:*\n${formatted}` });
       }
       const name = normalizeGroupName(rawName);
       if (forbidden(name)) return forbiddenReply(name);
       const members = listGroupMembers(name);
+      const links = listLinksForGroup(name);
+      const syncLines = links.map(
+        (l) =>
+          `_synced from <#${l.channel_id}>_${
+            l.last_error ? ` — ${l.active ? ":warning:" : ":no_entry:"} ${l.last_error}` : ""
+          }`,
+      );
       if (members.length === 0) {
-        return c.json({ response_type: "ephemeral", text: `group \`${name}\` is empty.` });
+        return c.json({
+          response_type: "ephemeral",
+          text: [`group \`${name}\` is empty.`, ...syncLines].join("\n"),
+        });
       }
       const formatted = members.map((id) => `• <@${id}>`).join("\n");
       return c.json({
         response_type: "ephemeral",
-        text: `*members of \`${name}\`:*\n${formatted}`,
+        text: [`*members of \`${name}\`:*`, ...syncLines, formatted].join("\n"),
       });
+    }
+
+    // live sync: /docs group link <name> [#channel]
+    //            /docs group unlink <name> [#channel] [keep]
+    // the channel defaults to the one the command was run in.
+    if ((action === "link" || action === "unlink") && rawName) {
+      const name = normalizeGroupName(rawName);
+      if (forbidden(name)) return forbiddenReply(name);
+      // anything besides a channel mention (and `keep` for unlink) means we
+      // couldn't read the channel, e.g. a plain #name when the slash command
+      // doesn't escape channels. refuse rather than fall back to this channel.
+      const words = groupTarget.replace(/<#[^>]*>/g, " ").split(/\s+/).filter(Boolean);
+      const keep = action === "unlink" && words.some((w) => w.toLowerCase() === "keep");
+      const unknown = words.filter((w) => !(action === "unlink" && w.toLowerCase() === "keep"));
+      if (unknown.length) {
+        return c.json({
+          response_type: "ephemeral",
+          text:
+            `i couldn't read \`${unknown.join(" ")}\` as a channel. pick it from the # autocomplete, ` +
+            `or run \`/docs group ${action} ${name}\` inside the channel.`,
+        });
+      }
+      const channelId = parseChannelMention(groupTarget) || params.get("channel_id");
+      if (!channelId) {
+        return c.json({ response_type: "ephemeral", text: "couldn't determine the channel." });
+      }
+
+      if (action === "unlink") {
+        const n = unlinkChannel(name, channelId, keep, userId);
+        if (n === null) {
+          return c.json({
+            response_type: "ephemeral",
+            text: `<#${channelId}> isn't linked to \`${name}\`.`,
+          });
+        }
+        return c.json({
+          response_type: "ephemeral",
+          text: keep
+            ? `unlinked <#${channelId}> from \`${name}\`. its ${n} member${n === 1 ? "" : "s"} stay in the group as if added by hand.`
+            : `unlinked <#${channelId}> from \`${name}\`. ${n} ${n === 1 ? "person who was" : "people who were"} only in through it ${n === 1 ? "is" : "are"} out of the group now.`,
+        });
+      }
+
+      const check = await checkLinkable(channelId, { requireMember: admin ? undefined : userId });
+      if (!check.ok) return c.json({ response_type: "ephemeral", text: check.error });
+      // like `group add`, an admin can link to a group that doesn't exist yet.
+      // (group admins only get here for groups they already admin.)
+      createGroup(name, "", userId);
+      const { created, done } = linkAndSync(name, channelId, check.name, userId);
+
+      // the first sync can take a while on a big channel, longer than slack
+      // gives a slash command to answer, so report it through response_url.
+      const responseUrl = params.get("response_url") || "";
+      done
+        .then((report) => postToResponseUrl(responseUrl, describeLinkReport(name, channelId, report)))
+        .catch((err) =>
+          postToResponseUrl(
+            responseUrl,
+            `<#${channelId}> is linked to \`${name}\`, but the first sync failed: ${describeSyncError(err)}. ` +
+              `run \`/docs group link ${name}\` here to try again.`,
+          ),
+        )
+        .catch((err) => console.error("failed to post link result:", err));
+
+      const lines = [
+        created
+          ? `linking <#${channelId}> to \`${name}\` and adding everyone in it. i'll post here when that's done.`
+          : `<#${channelId}> is already linked to \`${name}\`, so i'm resyncing it now.`,
+      ];
+      if (!check.isPrivate) {
+        lines.push(
+          ":warning: this channel is public, so anyone in the workspace can join it and get into the docs.",
+        );
+      }
+      return c.json({ response_type: "ephemeral", text: lines.join("\n") });
     }
 
     if ((action === "add" || action === "remove") && rawName) {
       const name = normalizeGroupName(rawName);
       if (forbidden(name)) return forbiddenReply(name);
 
-      // sync a whole channel into / out of the group
+      // copy a whole channel into / out of the group, once
       if (groupTarget.toLowerCase() === "channel") {
         const channelId = params.get("channel_id");
         if (!channelId) {
           return c.json({ response_type: "ephemeral", text: "couldn't determine the channel." });
+        }
+        // a linked channel already syncs. copying it in by hand would pin
+        // everyone (so leaving wouldn't remove them), and removing by hand
+        // would be undone by the next sync.
+        if (getLinkedGroups(channelId).includes(name)) {
+          return c.json({
+            response_type: "ephemeral",
+            text:
+              action === "add"
+                ? `this channel is linked to \`${name}\`, so everyone in it is already in the group and stays in step.`
+                : `this channel is linked to \`${name}\`, so i'd just add them back. run \`/docs group unlink ${name}\` here instead.`,
+          });
         }
         try {
           const members = await getChannelMembers(channelId);
@@ -228,15 +356,29 @@ slack.post("/slack/command", async (c) => {
         });
       }
       if (action === "add") {
+        const viaChannels = isManualMember(memberId, name) ? [] : linkedChannelsFor(memberId, name);
         const ok = addToGroup(memberId, name, userId);
         return c.json({
           response_type: "ephemeral",
-          text: ok
-            ? `added <@${memberId}> to group \`${name}\`.`
-            : `<@${memberId}> is already in group \`${name}\`.`,
+          text: !ok
+            ? `<@${memberId}> is already in group \`${name}\`.`
+            : viaChannels.length
+              ? `added <@${memberId}> to \`${name}\` by hand. they were already in through ${channelList(viaChannels)}, and now they'll stay even if they leave.`
+              : `added <@${memberId}> to group \`${name}\`.`,
         });
       }
       const ok = removeFromGroup(memberId, name);
+      const viaChannels = linkedChannelsFor(memberId, name);
+      if (viaChannels.length) {
+        return c.json({
+          response_type: "ephemeral",
+          text:
+            (ok
+              ? `removed <@${memberId}>'s hand-added membership, but they're still in \`${name}\` through ${channelList(viaChannels)}. `
+              : `<@${memberId}> is in \`${name}\` through ${channelList(viaChannels)}, not by hand. `) +
+            "they'll drop out when they leave, or when the channel is unlinked.",
+        });
+      }
       return c.json({
         response_type: "ephemeral",
         text: ok
@@ -253,6 +395,8 @@ slack.post("/slack/command", async (c) => {
         "`/docs group add <name> channel` — add everyone in this channel",
         "`/docs group remove <name> @user` — remove user from a group",
         "`/docs group remove <name> channel` — remove everyone in this channel",
+        "`/docs group link <name>` — keep this channel in sync with a group (joins and leaves too)",
+        "`/docs group unlink <name>` — stop syncing; add `keep` to keep its members in the group",
         "`/docs group list` — show all groups",
         "`/docs group list <name>` — show members of a group",
         ...(admin
@@ -274,6 +418,7 @@ slack.post("/slack/command", async (c) => {
         "*usage:*",
         "`/docs group add <name> @user` — grant access via a group",
         "`/docs group add <name> channel` — add this channel to a group",
+        "`/docs group link <name>` — keep this channel in sync with a group",
         "`/docs group list` — show groups",
         "`/docs group admin add <name> @user` — let someone manage one group",
         "`/docs whitelist remove @user` — revoke all access (every group + group-admin roles)",
@@ -296,6 +441,16 @@ slack.post("/slack/command", async (c) => {
     const channelId = params.get("channel_id");
     if (!channelId) {
       return c.json({ response_type: "ephemeral", text: "couldn't determine the channel." });
+    }
+    // everyone here keeps access through the link, so a revoke wouldn't stick
+    const linkedTo = getLinkedGroups(channelId);
+    if (linkedTo.length) {
+      return c.json({
+        response_type: "ephemeral",
+        text:
+          `this channel is linked to ${linkedTo.map((g) => `\`${g}\``).join(", ")}, so everyone here would keep access. ` +
+          `unlink it first (\`/docs group unlink <name>\`), then run this again.`,
+      });
     }
 
     try {
@@ -328,11 +483,13 @@ slack.post("/slack/command", async (c) => {
   // whitelist commands (add is deprecated, handled above)
   if (group === "whitelist" && action === "remove") {
     const ok = removeFromWhitelist(targetId);
+    const warning = linkedAccessWarning(targetId);
+    const text = ok
+      ? `revoked <@${targetId}>'s whitelist entry, hand-added group memberships, and any group-admin roles.`
+      : `<@${targetId}> had no whitelist entry, hand-added memberships or group-admin roles.`;
     return c.json({
       response_type: "ephemeral",
-      text: ok
-        ? `revoked access for <@${targetId}> (removed from the whitelist, every group, and any group-admin roles).`
-        : `<@${targetId}> didn't have access.`,
+      text: warning ? `${text}\n${warning}` : text,
     });
   }
 

@@ -23,7 +23,22 @@ import {
   listGroupMembers,
   addGroupAdmin,
   removeGroupAdmin,
+  isManualMember,
+  linkedChannelsFor,
+  listChannelLinks,
+  unlinkChannel,
+  type ChannelLink,
 } from "./db.js";
+import {
+  checkLinkable,
+  linkAndSync,
+  describeSyncError,
+  linkedAccessWarning,
+  channelList,
+  onMemberJoined,
+  onMemberLeft,
+  onBotLeftChannel,
+} from "./channelSync.js";
 
 const home = new Hono();
 
@@ -145,6 +160,14 @@ function buildHomeView(viewerId: string) {
     }
   }
 
+  // linked channels (live sync)
+  const links = listChannelLinks();
+  blocks.push({ type: "divider" });
+  blocks.push(syncedChannelsSection(links));
+  if (admin && groups.length) {
+    blocks.push(linkButtons(links.length > 0));
+  }
+
   // slash command reference — the buttons above cover everything, but the
   // /docs commands work anywhere in slack (and channel sync is command-only).
   if (admin) {
@@ -156,7 +179,8 @@ function buildHomeView(viewerId: string) {
         text: [
           "*Slash commands* — `/docs ...` works in any channel:",
           "`group add <name> @user` · `group remove <name> @user`",
-          "`group add <name> channel` · `group remove <name> channel` — sync a channel into a group",
+          "`group add <name> channel` · `group remove <name> channel` — copy a channel in or out, once",
+          "`group link <name>` · `group unlink <name> [keep]` — keep a channel in sync with a group",
           "`group list` · `group list <name>`",
           "`group admin add <name> @user` · `group admin remove <name> @user` · `group admin list <name>`",
           "`admin add @user` · `admin remove @user` · `admin list`",
@@ -169,7 +193,7 @@ function buildHomeView(viewerId: string) {
       elements: [
         {
           type: "mrkdwn",
-          text: "channel sync (`... channel`) is only available as a slash command — run it inside the target channel.",
+          text: "one-off channel copies (`... channel`) are slash-only: run them inside the channel. linked channels can be managed with the buttons above.",
         },
       ],
     });
@@ -208,12 +232,17 @@ function buildGroupAdminView(managed: string[]) {
       members.length > MEMBER_PREVIEW
         ? `\n_…and ${members.length - MEMBER_PREVIEW} more — \`/docs group list ${name}\` shows everyone_`
         : "";
+    const synced = listChannelLinks()
+      .filter((l) => l.group_name === name)
+      .map((l) => `_synced from <#${l.channel_id}> · ${syncStatus(l)}_\n`)
+      .join("");
     blocks.push({
       type: "section",
       text: {
         type: "mrkdwn",
         text:
           `*\`${name}\`* · ${members.length} member${members.length === 1 ? "" : "s"}\n` +
+          synced +
           (members.length ? shown + more : "_no members yet_"),
       },
     });
@@ -226,6 +255,7 @@ function buildGroupAdminView(managed: string[]) {
       button("Remove member", "group_remove", "danger"),
     ],
   });
+  blocks.push(linkButtons(visibleLinks(managed).length > 0));
   blocks.push({ type: "divider" });
   blocks.push({
     type: "section",
@@ -234,7 +264,8 @@ function buildGroupAdminView(managed: string[]) {
       text: [
         "*Slash commands* — `/docs ...` works in any channel:",
         "`group add <name> @user` · `group remove <name> @user`",
-        "`group add <name> channel` · `group remove <name> channel` — run inside the channel to sync",
+        "`group add <name> channel` · `group remove <name> channel` — copy a channel in or out, once",
+        "`group link <name>` · `group unlink <name> [keep]` — keep a channel in sync with a group",
         "`group list` · `group list <name>`",
       ].join("\n"),
     },
@@ -251,6 +282,48 @@ function button(text: string, action_id: string, style?: "primary" | "danger") {
   };
   if (style) el.style = style;
   return el;
+}
+
+// "synced 5 minutes ago", a warning, or "syncing…" before the first sync.
+function syncStatus(l: ChannelLink): string {
+  if (!l.active) return `:no_entry: ${l.last_error || "not counting toward the group right now"}`;
+  if (l.last_error) return `:warning: ${l.last_error}`;
+  if (!l.last_synced_at) return "syncing…";
+  // sqlite's datetime('now') is utc without a zone marker
+  const unix = Math.floor(Date.parse(`${l.last_synced_at.replace(" ", "T")}Z`) / 1000);
+  return `synced <!date^${unix}^{ago}|${l.last_synced_at} UTC>`;
+}
+
+function syncedChannelsSection(links: ChannelLink[]) {
+  return {
+    type: "section",
+    text: {
+      type: "mrkdwn",
+      text:
+        "*Synced channels* — people who join or leave these channels join or leave the group too\n" +
+        (links.length
+          ? links
+              .map((l) => `• <#${l.channel_id}> → \`${l.group_name}\` · ${syncStatus(l)}`)
+              .join("\n")
+          : "_none yet — link a channel to keep a group in step with it_"),
+    },
+  };
+}
+
+function linkButtons(hasLinks: boolean) {
+  return {
+    type: "actions",
+    elements: [
+      button("Link channel", "channel_link", "primary"),
+      ...(hasLinks ? [button("Unlink channel", "channel_unlink", "danger")] : []),
+    ],
+  };
+}
+
+// links in the given groups (all of them for admins).
+function visibleLinks(groups: string[] | null): ChannelLink[] {
+  const all = listChannelLinks();
+  return groups ? all.filter((l) => groups.includes(l.group_name)) : all;
 }
 
 // publish the home tab for a user (best-effort)
@@ -393,7 +466,10 @@ function deleteGroupModal() {
     blocks: [
       {
         type: "section",
-        text: { type: "mrkdwn", text: "this removes the group and all its membership. it can't be undone." },
+        text: {
+          type: "mrkdwn",
+          text: "this removes the group, all its membership and any linked channels. it can't be undone.",
+        },
       },
       groupSelect("group", "Group to delete"),
     ],
@@ -421,6 +497,115 @@ function groupMemberModal(callbackId: string, title: string, verb: string, names
   };
 }
 
+// link a channel to a group: its members join now and stay in step.
+function linkChannelModal(names: string[]) {
+  return {
+    type: "modal",
+    callback_id: "channel_link",
+    title: { type: "plain_text", text: "Link a channel" },
+    submit: { type: "plain_text", text: "Link" },
+    close: { type: "plain_text", text: "Cancel" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text:
+            "everyone in the channel joins the group now, and from then on people who join or leave " +
+            "the channel join or leave the group too. anyone already in the group by hand who's in the " +
+            "channel is handed over to it, so they'll drop out if they leave. invite the docs bot to the channel first.",
+        },
+      },
+      groupSelect("group", "Group", names),
+      {
+        type: "input",
+        block_id: "channel",
+        label: { type: "plain_text", text: "Channel" },
+        element: {
+          type: "conversations_select",
+          action_id: "channel",
+          placeholder: { type: "plain_text", text: "Pick a channel" },
+          filter: { include: ["public", "private"], exclude_bot_users: true },
+        },
+      },
+      {
+        type: "context",
+        elements: [
+          {
+            type: "mrkdwn",
+            text: ":warning: anyone who can join a public channel gets into the docs this way. private channels are safer.",
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function unlinkChannelModal(links: ChannelLink[]) {
+  return {
+    type: "modal",
+    callback_id: "channel_unlink",
+    title: { type: "plain_text", text: "Unlink a channel" },
+    submit: { type: "plain_text", text: "Unlink" },
+    close: { type: "plain_text", text: "Cancel" },
+    blocks: [
+      {
+        type: "input",
+        block_id: "link",
+        label: { type: "plain_text", text: "Linked channel" },
+        element: {
+          type: "static_select",
+          action_id: "link",
+          placeholder: { type: "plain_text", text: "Pick a linked channel" },
+          options: links.map((l) => ({
+            text: {
+              type: "plain_text",
+              text: `#${l.channel_name || l.channel_id} → ${l.group_name}`.slice(0, 75),
+            },
+            value: `${l.channel_id}:${l.group_name}`,
+          })),
+        },
+      },
+      {
+        type: "input",
+        block_id: "keep",
+        optional: true,
+        label: { type: "plain_text", text: "Members" },
+        element: {
+          type: "checkboxes",
+          action_id: "keep",
+          options: [
+            {
+              text: { type: "plain_text", text: "keep everyone who's in the channel now in the group" },
+              value: "keep",
+            },
+          ],
+        },
+      },
+      {
+        type: "context",
+        elements: [
+          {
+            type: "mrkdwn",
+            text: "otherwise, people who were only in the group through this channel lose it straight away.",
+          },
+        ],
+      },
+    ],
+  };
+}
+
+// shown in place of a modal after a submission that worked, but not entirely
+// the way the person probably expected.
+function noticeModal(title: string, text: string) {
+  return {
+    type: "modal",
+    title: { type: "plain_text", text: title },
+    close: { type: "plain_text", text: "Done" },
+    blocks: [{ type: "section", text: { type: "mrkdwn", text } }],
+  };
+}
+
 // groups a viewer may pick in member modals: all for admins, their own otherwise.
 function manageableGroups(viewerId: string): string[] {
   return isAdmin(viewerId) ? getGroupNames() : getAdminGroupsForUser(viewerId);
@@ -440,11 +625,13 @@ const MODALS: Record<string, (viewerId: string) => any> = {
     groupMemberModal("group_admin_add", "Add group admin", "make a group admin", getGroupNames()),
   group_admin_remove: () =>
     groupMemberModal("group_admin_remove", "Remove group admin", "remove as group admin", getGroupNames()),
+  channel_link: (v) => linkChannelModal(manageableGroups(v)),
+  channel_unlink: (v) => unlinkChannelModal(visibleLinks(isAdmin(v) ? null : getAdminGroupsForUser(v))),
 };
 
 // actions a group admin (not a global admin) may take. everything else is
 // global-admin only. submissions are re-checked against the chosen group.
-const GROUP_ADMIN_ACTIONS = new Set(["group_add", "group_remove"]);
+const GROUP_ADMIN_ACTIONS = new Set(["group_add", "group_remove", "channel_link", "channel_unlink"]);
 
 // ---------------------------------------------------------------------------
 // events api — render the home tab when opened
@@ -466,9 +653,27 @@ home.post("/slack/events", async (c) => {
     return c.json({ challenge: payload.challenge });
   }
 
-  if (payload.type === "event_callback" && payload.event?.type === "app_home_opened") {
-    // render asynchronously; ack immediately so slack doesn't retry
-    publishHome(payload.event.user).catch((e) => console.error("publishHome error:", e));
+  // handle asynchronously and ack immediately so slack doesn't retry. the
+  // membership writes are idempotent, so a retry that does arrive is harmless.
+  if (payload.type === "event_callback") {
+    const ev = payload.event || {};
+    const log = (what: string) => (e: unknown) => console.error(`${what} error:`, describeSyncError(e));
+    switch (ev.type) {
+      case "app_home_opened":
+        publishHome(ev.user).catch((e) => console.error("publishHome error:", e));
+        break;
+      // live channel sync. slack only sends these for channels the bot is in.
+      case "member_joined_channel":
+        onMemberJoined(ev.channel, ev.user).catch(log("member_joined_channel"));
+        break;
+      case "member_left_channel":
+        onMemberLeft(ev.channel, ev.user).catch(log("member_left_channel"));
+        break;
+      case "channel_left":
+      case "group_left":
+        onBotLeftChannel(ev.channel);
+        break;
+    }
   }
 
   return c.body(null, 200);
@@ -524,7 +729,7 @@ home.post("/slack/interactivity", async (c) => {
 
     if (!allowed(callbackId)) {
       // show the error on whichever input block this modal has.
-      const block = ["user", "name", "group"].find((b) => b in values) || "user";
+      const block = ["user", "name", "group", "link"].find((b) => b in values) || "user";
       return c.json({
         response_action: "errors",
         errors: { [block]: "you don't have permission to do that." },
@@ -532,10 +737,16 @@ home.post("/slack/interactivity", async (c) => {
     }
 
     switch (callbackId) {
-      case "wl_remove":
+      case "wl_remove": {
         if (!targetId) return err("user", "pick a user.");
         removeFromWhitelist(targetId);
+        const warning = linkedAccessWarning(targetId);
+        if (warning) {
+          publishHome(viewerId).catch((e) => console.error("publishHome error:", e));
+          return c.json({ response_action: "update", view: noticeModal("Not fully revoked", warning) });
+        }
         break;
+      }
       case "admin_add":
         if (!targetId) return err("user", "pick a user.");
         addAdmin(targetId, viewerId);
@@ -583,14 +794,62 @@ home.post("/slack/interactivity", async (c) => {
         }
         addToGroup(targetId, selectedGroup, viewerId);
         break;
-      case "group_remove":
+      case "group_remove": {
         if (!targetId) return err("user", "pick a user.");
         if (!selectedGroup) return err("group", "pick a group.");
         if (!canManageGroup(viewerId, selectedGroup)) {
           return err("group", "you can't manage this group.");
         }
+        // someone in through a linked channel stays in while they're in it
+        const viaChannels = linkedChannelsFor(targetId, selectedGroup);
+        if (viaChannels.length) {
+          if (!isManualMember(targetId, selectedGroup)) {
+            return err(
+              "user",
+              "they're in this group through a linked channel, not by hand. they'll drop out when they leave it, or when it's unlinked.",
+            );
+          }
+          removeFromGroup(targetId, selectedGroup);
+          publishHome(viewerId).catch((e) => console.error("publishHome error:", e));
+          return c.json({
+            response_action: "update",
+            view: noticeModal(
+              "Removed by hand",
+              `removed <@${targetId}>'s hand-added membership, but they're still in \`${selectedGroup}\` through ` +
+                `${channelList(viaChannels)}. they'll drop out when they leave, or when the channel is unlinked.`,
+            ),
+          });
+        }
         removeFromGroup(targetId, selectedGroup);
         break;
+      }
+      case "channel_link": {
+        if (!selectedGroup) return err("group", "pick a group.");
+        if (!canManageGroup(viewerId, selectedGroup)) {
+          return err("group", "you can't manage this group.");
+        }
+        const channelId: string | undefined = values.channel?.channel?.selected_conversation;
+        if (!channelId) return err("channel", "pick a channel.");
+        const check = await checkLinkable(channelId, { requireMember: admin ? undefined : viewerId });
+        if (!check.ok) return err("channel", check.error);
+        // the first sync can outlast slack's 3s submission window, so run it
+        // in the background and refresh the home tab when it's done.
+        const { done } = linkAndSync(selectedGroup, channelId, check.name, viewerId);
+        done
+          .catch((e) => console.error("first channel sync failed:", describeSyncError(e)))
+          .finally(() => publishHome(viewerId).catch((e) => console.error("publishHome error:", e)));
+        break;
+      }
+      case "channel_unlink": {
+        const [channelId, groupName] = (values.link?.link?.selected_option?.value || "").split(":");
+        if (!channelId || !groupName) return err("link", "pick a linked channel.");
+        if (!canManageGroup(viewerId, groupName)) return err("link", "you can't manage this group.");
+        const keep = (values.keep?.keep?.selected_options || []).length > 0;
+        if (unlinkChannel(groupName, channelId, keep, viewerId) === null) {
+          return err("link", "that channel isn't linked any more.");
+        }
+        break;
+      }
       case "group_admin_add":
         if (!targetId) return err("user", "pick a user.");
         if (!selectedGroup) return err("group", "pick a group.");

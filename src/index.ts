@@ -4,7 +4,8 @@ import { env } from "./env.js";
 import auth from "./auth.js";
 import slack from "./slack.js";
 import home from "./home.js";
-import { isAdmin, addAdmin, adminCount } from "./db.js";
+import { addAdmin, adminCount } from "./db.js";
+import { startChannelSync } from "./channelSync.js";
 
 const app = new Hono();
 
@@ -29,3 +30,7 @@ app.route("/", home);
 serve({ fetch: app.fetch, port: env.PORT }, (info) => {
   console.log(`gitbook-auth-proxy running on port ${info.port}`);
 });
+
+// keep linked channels in sync: resync shortly after boot (catching anything
+// missed while we were down), then on an interval.
+startChannelSync(env.CHANNEL_SYNC_INTERVAL_MINUTES);
