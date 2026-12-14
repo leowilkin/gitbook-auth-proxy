@@ -5,7 +5,6 @@ import {
   addAdmin,
   removeAdmin,
   adminCount,
-  addToWhitelist,
   removeFromWhitelist,
   listWhitelist,
   listAdmins,
@@ -18,6 +17,12 @@ import {
   deleteGroup,
   setGroupDescription,
   normalizeGroupName,
+  canManageGroup,
+  getAdminGroupsForUser,
+  listGroupAdmins,
+  listGroupMembers,
+  addGroupAdmin,
+  removeGroupAdmin,
 } from "./db.js";
 
 const home = new Hono();
@@ -26,10 +31,16 @@ const home = new Hono();
 // app home view
 // ---------------------------------------------------------------------------
 
-// build the App Home view for a given viewer. management buttons only render
-// for admins; everyone else gets a read-only summary.
+// build the App Home view for a given viewer. three tiers:
+//  - global admins see and manage everything
+//  - group admins see the groups they manage, with add/remove member buttons
+//  - everyone else gets a read-only summary
 function buildHomeView(viewerId: string) {
   const admin = isAdmin(viewerId);
+  if (!admin) {
+    const managed = getAdminGroupsForUser(viewerId);
+    if (managed.length) return buildGroupAdminView(managed);
+  }
   const whitelist = listWhitelist();
   const admins = listAdmins();
   const groups = listGroups();
@@ -53,21 +64,21 @@ function buildHomeView(viewerId: string) {
     { type: "divider" },
   ];
 
-  // whitelist
+  // legacy whitelist — new access is granted by groups only, so there's no
+  // "add" here. admins can still revoke someone's access entirely.
   blocks.push({
     type: "section",
     text: {
       type: "mrkdwn",
-      text: `*Whitelist* — ${whitelist.length} user${whitelist.length === 1 ? "" : "s"} can access the site`,
+      text:
+        "*Access* — anyone in a group can reach the site.\n" +
+        `_legacy whitelist: ${whitelist.length} entr${whitelist.length === 1 ? "y" : "ies"} from before access moved to groups._`,
     },
   });
   if (admin) {
     blocks.push({
       type: "actions",
-      elements: [
-        button("Add user", "wl_add", "primary"),
-        button("Remove user", "wl_remove", "danger"),
-      ],
+      elements: [button("Revoke access", "wl_remove", "danger")],
     });
   }
 
@@ -102,7 +113,11 @@ function buildHomeView(viewerId: string) {
           ? groups
               .map((g) => {
                 const desc = g.description ? ` — _${g.description}_` : "";
-                return `• \`${g.group_name}\`${desc} · ${g.count} member${g.count === 1 ? "" : "s"}`;
+                const gAdmins = listGroupAdmins(g.group_name);
+                const adminsText = gAdmins.length
+                  ? ` · admins: ${gAdmins.map((id) => `<@${id}>`).join(", ")}`
+                  : "";
+                return `• \`${g.group_name}\`${desc} · ${g.count} member${g.count === 1 ? "" : "s"}${adminsText}`;
               })
               .join("\n")
           : "_no groups yet — create one to get started_"),
@@ -123,6 +138,8 @@ function buildHomeView(viewerId: string) {
         elements: [
           button("Add member", "group_add", "primary"),
           button("Remove member", "group_remove", "danger"),
+          button("Add group admin", "group_admin_add"),
+          button("Remove group admin", "group_admin_remove"),
         ],
       });
     }
@@ -138,12 +155,12 @@ function buildHomeView(viewerId: string) {
         type: "mrkdwn",
         text: [
           "*Slash commands* — `/docs ...` works in any channel:",
-          "`whitelist add @user` · `whitelist remove @user` · `whitelist list`",
-          "`whitelist add channel` · `whitelist remove channel` — sync everyone in a channel",
-          "`admin add @user` · `admin remove @user` · `admin list`",
           "`group add <name> @user` · `group remove <name> @user`",
           "`group add <name> channel` · `group remove <name> channel` — sync a channel into a group",
           "`group list` · `group list <name>`",
+          "`group admin add <name> @user` · `group admin remove <name> @user` · `group admin list <name>`",
+          "`admin add @user` · `admin remove @user` · `admin list`",
+          "`whitelist remove @user` · `whitelist remove channel` · `whitelist list` — legacy cleanup (`whitelist add` is deprecated)",
         ].join("\n"),
       },
     });
@@ -157,6 +174,71 @@ function buildHomeView(viewerId: string) {
       ],
     });
   }
+
+  return { type: "home", blocks };
+}
+
+// how many member mentions to show per group before truncating (slack caps
+// section text at 3000 chars).
+const MEMBER_PREVIEW = 50;
+
+// home view for a group admin: only the groups they manage, with members.
+function buildGroupAdminView(managed: string[]) {
+  const blocks: any[] = [
+    {
+      type: "header",
+      text: { type: "plain_text", text: "📚 GitBook Access Manager" },
+    },
+    {
+      type: "context",
+      elements: [
+        {
+          type: "mrkdwn",
+          text: "you're a *group admin* — you can add and remove members of the groups below.",
+        },
+      ],
+    },
+    { type: "divider" },
+  ];
+
+  for (const name of managed) {
+    const members = listGroupMembers(name);
+    const shown = members.slice(0, MEMBER_PREVIEW).map((id) => `• <@${id}>`).join("\n");
+    const more =
+      members.length > MEMBER_PREVIEW
+        ? `\n_…and ${members.length - MEMBER_PREVIEW} more — \`/docs group list ${name}\` shows everyone_`
+        : "";
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text:
+          `*\`${name}\`* · ${members.length} member${members.length === 1 ? "" : "s"}\n` +
+          (members.length ? shown + more : "_no members yet_"),
+      },
+    });
+  }
+
+  blocks.push({
+    type: "actions",
+    elements: [
+      button("Add member", "group_add", "primary"),
+      button("Remove member", "group_remove", "danger"),
+    ],
+  });
+  blocks.push({ type: "divider" });
+  blocks.push({
+    type: "section",
+    text: {
+      type: "mrkdwn",
+      text: [
+        "*Slash commands* — `/docs ...` works in any channel:",
+        "`group add <name> @user` · `group remove <name> @user`",
+        "`group add <name> channel` · `group remove <name> channel` — run inside the channel to sync",
+        "`group list` · `group list <name>`",
+      ].join("\n"),
+    },
+  });
 
   return { type: "home", blocks };
 }
@@ -205,9 +287,9 @@ function userPickerModal(callbackId: string, title: string, label: string) {
   };
 }
 
-// a dropdown of existing groups (slack rejects selects with no options, so
-// callers must guard against the empty case).
-function groupSelect(blockId: string, label: string) {
+// a dropdown of groups (slack rejects selects with no options, so callers
+// must guard against the empty case). pass names to limit the choices.
+function groupSelect(blockId: string, label: string, names: string[] = getGroupNames()) {
   return {
     type: "input",
     block_id: blockId,
@@ -216,7 +298,7 @@ function groupSelect(blockId: string, label: string) {
       type: "static_select",
       action_id: blockId,
       placeholder: { type: "plain_text", text: "Pick a group" },
-      options: getGroupNames().map((name) => ({
+      options: names.map((name) => ({
         text: { type: "plain_text", text: name },
         value: name,
       })),
@@ -318,8 +400,9 @@ function deleteGroupModal() {
   };
 }
 
-// add/remove a user to/from an existing group (group chosen from a dropdown).
-function groupMemberModal(callbackId: string, title: string, verb: string) {
+// add/remove a user to/from an existing group (group chosen from a dropdown,
+// limited to the groups the viewer may manage).
+function groupMemberModal(callbackId: string, title: string, verb: string, names: string[]) {
   return {
     type: "modal",
     callback_id: callbackId,
@@ -333,22 +416,35 @@ function groupMemberModal(callbackId: string, title: string, verb: string) {
         label: { type: "plain_text", text: `User to ${verb}` },
         element: { type: "users_select", action_id: "user" },
       },
-      groupSelect("group", "Group"),
+      groupSelect("group", "Group", names),
     ],
   };
 }
 
-const MODALS: Record<string, () => any> = {
-  wl_add: () => userPickerModal("wl_add", "Add to whitelist", "User to grant access"),
-  wl_remove: () => userPickerModal("wl_remove", "Remove from whitelist", "User to revoke"),
+// groups a viewer may pick in member modals: all for admins, their own otherwise.
+function manageableGroups(viewerId: string): string[] {
+  return isAdmin(viewerId) ? getGroupNames() : getAdminGroupsForUser(viewerId);
+}
+
+const MODALS: Record<string, (viewerId: string) => any> = {
+  wl_remove: () => userPickerModal("wl_remove", "Revoke access", "User to revoke (removes from every group)"),
   admin_add: () => userPickerModal("admin_add", "Add admin", "User to make admin"),
   admin_remove: () => userPickerModal("admin_remove", "Remove admin", "Admin to remove"),
   group_new: () => newGroupModal(),
   group_edit: () => editGroupModal(),
   group_delete: () => deleteGroupModal(),
-  group_add: () => groupMemberModal("group_add", "Add to group", "add"),
-  group_remove: () => groupMemberModal("group_remove", "Remove from group", "remove"),
+  group_add: (v) => groupMemberModal("group_add", "Add to group", "add", manageableGroups(v)),
+  group_remove: (v) =>
+    groupMemberModal("group_remove", "Remove from group", "remove", manageableGroups(v)),
+  group_admin_add: () =>
+    groupMemberModal("group_admin_add", "Add group admin", "make a group admin", getGroupNames()),
+  group_admin_remove: () =>
+    groupMemberModal("group_admin_remove", "Remove group admin", "remove as group admin", getGroupNames()),
 };
+
+// actions a group admin (not a global admin) may take. everything else is
+// global-admin only. submissions are re-checked against the chosen group.
+const GROUP_ADMIN_ACTIONS = new Set(["group_add", "group_remove"]);
 
 // ---------------------------------------------------------------------------
 // events api — render the home tab when opened
@@ -396,25 +492,20 @@ home.post("/slack/interactivity", async (c) => {
   const payload = JSON.parse(params.get("payload") || "{}");
   const viewerId: string = payload.user?.id || "";
 
-  // every action here is admin-only
-  if (!isAdmin(viewerId)) {
-    if (payload.type === "view_submission") {
-      return c.json({
-        response_action: "errors",
-        errors: { user: "you don't have admin access." },
-      });
-    }
-    return c.body(null, 200);
-  }
+  // global admins can do everything; group admins only member add/remove
+  // for their own groups; everyone else nothing.
+  const admin = isAdmin(viewerId);
+  const allowed = (id: string | undefined) =>
+    !!id && (admin || (GROUP_ADMIN_ACTIONS.has(id) && getAdminGroupsForUser(viewerId).length > 0));
 
   // button click → open the matching modal
   if (payload.type === "block_actions") {
     const actionId = payload.actions?.[0]?.action_id;
-    const make = actionId && MODALS[actionId];
+    const make = allowed(actionId) && MODALS[actionId];
     if (make && payload.trigger_id) {
       const res = await slackApi("views.open", {
         trigger_id: payload.trigger_id,
-        view: make(),
+        view: make(viewerId),
       });
       if (!(res as any).ok) console.error("views.open failed:", (res as any).error);
     }
@@ -431,11 +522,16 @@ home.post("/slack/interactivity", async (c) => {
     const err = (block: string, msg: string) =>
       c.json({ response_action: "errors", errors: { [block]: msg } });
 
+    if (!allowed(callbackId)) {
+      // first input block of every modal is "user" or "name"; either works
+      // as a place to show the error.
+      return c.json({
+        response_action: "errors",
+        errors: { [values.user ? "user" : "name"]: "you don't have permission to do that." },
+      });
+    }
+
     switch (callbackId) {
-      case "wl_add":
-        if (!targetId) return err("user", "pick a user.");
-        addToWhitelist(targetId, viewerId);
-        break;
       case "wl_remove":
         if (!targetId) return err("user", "pick a user.");
         removeFromWhitelist(targetId);
@@ -481,12 +577,33 @@ home.post("/slack/interactivity", async (c) => {
       case "group_add":
         if (!targetId) return err("user", "pick a user.");
         if (!selectedGroup) return err("group", "pick a group.");
+        // never trust the dropdown — re-check the viewer can manage this group
+        if (!canManageGroup(viewerId, selectedGroup)) {
+          return err("group", "you can't manage this group.");
+        }
         addToGroup(targetId, selectedGroup, viewerId);
         break;
       case "group_remove":
         if (!targetId) return err("user", "pick a user.");
         if (!selectedGroup) return err("group", "pick a group.");
+        if (!canManageGroup(viewerId, selectedGroup)) {
+          return err("group", "you can't manage this group.");
+        }
         removeFromGroup(targetId, selectedGroup);
+        break;
+      case "group_admin_add":
+        if (!targetId) return err("user", "pick a user.");
+        if (!selectedGroup) return err("group", "pick a group.");
+        addGroupAdmin(targetId, selectedGroup, viewerId);
+        publishHome(targetId).catch((e) => console.error("publishHome error:", e));
+        break;
+      case "group_admin_remove":
+        if (!targetId) return err("user", "pick a user.");
+        if (!selectedGroup) return err("group", "pick a group.");
+        if (!removeGroupAdmin(targetId, selectedGroup)) {
+          return err("user", `they aren't an admin of \`${selectedGroup}\`.`);
+        }
+        publishHome(targetId).catch((e) => console.error("publishHome error:", e));
         break;
       default:
         return c.body(null, 200);

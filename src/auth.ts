@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import * as jose from "jose";
 import { env } from "./env.js";
-import { isWhitelisted, getGroupsForUser } from "./db.js";
+import { hasSiteAccess, getGroupsForUser } from "./db.js";
 
 const auth = new Hono();
 
@@ -110,13 +110,13 @@ auth.get("/callback", async (c) => {
     );
   }
 
-  // check whitelist
-  if (!isWhitelisted(slackId)) {
+  // site access comes from group membership (or a legacy whitelist entry)
+  if (!hasSiteAccess(slackId)) {
     return c.html(
       `<html><body style="font-family:system-ui;max-width:500px;margin:80px auto;text-align:center">
         <h2>access denied</h2>
-        <p>your slack account (<code>${slackId}</code>) is not on the whitelist.</p>
-        <p>ask an admin to run: <code>/docs whitelist add @you</code></p>
+        <p>your slack account (<code>${slackId}</code>) isn't in any docs group.</p>
+        <p>ask an admin or the admin of your group to add you: <code>/docs group add &lt;group&gt; @you</code></p>
       </body></html>`,
       403,
     );
