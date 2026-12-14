@@ -8,7 +8,6 @@ import {
   isAdmin,
   addAdmin,
   removeAdmin,
-  addToWhitelist,
   removeFromWhitelist,
   listWhitelist,
   listAdmins,
@@ -18,7 +17,18 @@ import {
   removeFromGroup,
   listGroupMembers,
   listGroups,
+  groupExists,
+  canManageGroup,
+  getAdminGroupsForUser,
+  addGroupAdmin,
+  removeGroupAdmin,
+  listGroupAdmins,
 } from "./db.js";
+
+const WHITELIST_ADD_DEPRECATED =
+  "adding people to the general whitelist is deprecated — all access is granted by groups now. " +
+  "use `/docs group add <name> @user` (or `... channel`) instead. " +
+  "`whitelist remove` and `whitelist list` still work for cleaning up old entries.";
 
 const slack = new Hono();
 
@@ -35,8 +45,12 @@ slack.post("/slack/command", async (c) => {
   const userId = params.get("user_id") || "";
   const text = (params.get("text") || "").trim();
 
-  // check if invoking user is an admin
-  if (!isAdmin(userId)) {
+  // global admins can do everything. group admins can only add/remove/list
+  // members of the groups they admin — every group command below re-checks
+  // canManageGroup for the specific group.
+  const admin = isAdmin(userId);
+  const managedGroups = admin ? [] : getAdminGroupsForUser(userId);
+  if (!admin && managedGroups.length === 0) {
     return c.json({
       response_type: "ephemeral",
       text: "you don't have admin access. ask an existing admin to run `/docs admin add @you`.",
@@ -44,9 +58,21 @@ slack.post("/slack/command", async (c) => {
   }
 
   const parts = text.split(/\s+/);
-  const group = parts[0]?.toLowerCase(); // "whitelist" or "admin"
-  const action = parts[1]?.toLowerCase(); // "add", "remove", or "list"
+  const group = parts[0]?.toLowerCase(); // "whitelist", "admin", or "group"
+  const action = parts[1]?.toLowerCase(); // "add", "remove", "list" (or "admin" under group)
   const rest = parts.slice(2).join(" ");
+
+  if (!admin && !(group === "group" && ["add", "remove", "list"].includes(action))) {
+    return c.json({
+      response_type: "ephemeral",
+      text: [
+        `you're a group admin for ${managedGroups.map((g) => `\`${g}\``).join(", ")}. you can run:`,
+        "`/docs group add <name> @user` · `/docs group add <name> channel`",
+        "`/docs group remove <name> @user` · `/docs group remove <name> channel`",
+        "`/docs group list` · `/docs group list <name>`",
+      ].join("\n"),
+    });
+  }
 
   // handle list commands
   if (group === "whitelist" && action === "list") {
@@ -71,12 +97,74 @@ slack.post("/slack/command", async (c) => {
   //   /docs group list            — all groups + member counts
   //   /docs group list <name>     — members of a group
   if (group === "group") {
+    // /docs group admin add|remove <name> @user · /docs group admin list <name>
+    // only global admins can appoint or remove group admins (the non-admin
+    // gate above already rejects action "admin").
+    if (action === "admin") {
+      const subAction = parts[2]?.toLowerCase();
+      const name = normalizeGroupName(parts[3] || "");
+      const target = parts.slice(4).join(" ").trim();
+      const usage = [
+        "*group admin usage:*",
+        "`/docs group admin add <name> @user` — let someone manage one group's members",
+        "`/docs group admin remove <name> @user` — take that away",
+        "`/docs group admin list <name>` — show a group's admins",
+      ].join("\n");
+      if (!name || !["add", "remove", "list"].includes(subAction)) {
+        return c.json({ response_type: "ephemeral", text: usage });
+      }
+      if (!groupExists(name)) {
+        return c.json({ response_type: "ephemeral", text: `group \`${name}\` doesn't exist.` });
+      }
+      if (subAction === "list") {
+        const admins = listGroupAdmins(name);
+        return c.json({
+          response_type: "ephemeral",
+          text: admins.length
+            ? `*admins of \`${name}\`:*\n${admins.map((id) => `• <@${id}>`).join("\n")}`
+            : `group \`${name}\` has no group admins.`,
+        });
+      }
+      const targetId = parseUserMention(target);
+      if (!targetId) {
+        return c.json({ response_type: "ephemeral", text: usage });
+      }
+      if (subAction === "add") {
+        const ok = addGroupAdmin(targetId, name, userId);
+        return c.json({
+          response_type: "ephemeral",
+          text: ok
+            ? `<@${targetId}> can now manage members of \`${name}\`.`
+            : `<@${targetId}> is already an admin of \`${name}\`.`,
+        });
+      }
+      const ok = removeGroupAdmin(targetId, name);
+      return c.json({
+        response_type: "ephemeral",
+        text: ok
+          ? `<@${targetId}> is no longer an admin of \`${name}\`.`
+          : `<@${targetId}> wasn't an admin of \`${name}\`.`,
+      });
+    }
+
     const rawName = parts[2] || "";
     const groupTarget = parts.slice(3).join(" ").trim();
 
+    // scope check for a named group. group admins can only touch existing
+    // groups they admin (addToGroup would otherwise create a new group).
+    const forbidden = (name: string) =>
+      !canManageGroup(userId, name) || (!admin && !groupExists(name));
+    const forbiddenReply = (name: string) =>
+      c.json({
+        response_type: "ephemeral",
+        text: `you can't manage group \`${name}\`. you're an admin of: ${managedGroups.map((g) => `\`${g}\``).join(", ")}.`,
+      });
+
     if (action === "list") {
       if (!rawName) {
-        const groups = listGroups();
+        const groups = admin
+          ? listGroups()
+          : listGroups().filter((g) => managedGroups.includes(g.group_name));
         if (groups.length === 0) {
           return c.json({ response_type: "ephemeral", text: "no groups defined yet." });
         }
@@ -86,6 +174,7 @@ slack.post("/slack/command", async (c) => {
         return c.json({ response_type: "ephemeral", text: `*groups:*\n${formatted}` });
       }
       const name = normalizeGroupName(rawName);
+      if (forbidden(name)) return forbiddenReply(name);
       const members = listGroupMembers(name);
       if (members.length === 0) {
         return c.json({ response_type: "ephemeral", text: `group \`${name}\` is empty.` });
@@ -99,6 +188,7 @@ slack.post("/slack/command", async (c) => {
 
     if ((action === "add" || action === "remove") && rawName) {
       const name = normalizeGroupName(rawName);
+      if (forbidden(name)) return forbiddenReply(name);
 
       // sync a whole channel into / out of the group
       if (groupTarget.toLowerCase() === "channel") {
@@ -165,6 +255,13 @@ slack.post("/slack/command", async (c) => {
         "`/docs group remove <name> channel` — remove everyone in this channel",
         "`/docs group list` — show all groups",
         "`/docs group list <name>` — show members of a group",
+        ...(admin
+          ? [
+              "`/docs group admin add <name> @user` — make someone an admin of one group",
+              "`/docs group admin remove <name> @user` — remove a group admin",
+              "`/docs group admin list <name>` — show a group's admins",
+            ]
+          : []),
       ].join("\n"),
     });
   }
@@ -175,22 +272,26 @@ slack.post("/slack/command", async (c) => {
       response_type: "ephemeral",
       text: [
         "*usage:*",
-        "`/docs whitelist add @user` — grant access",
-        "`/docs whitelist add channel` — whitelist everyone in this channel",
-        "`/docs whitelist remove @user` — revoke access",
-        "`/docs whitelist remove channel` — remove everyone in this channel",
-        "`/docs whitelist list` — show whitelisted users",
+        "`/docs group add <name> @user` — grant access via a group",
+        "`/docs group add <name> channel` — add this channel to a group",
+        "`/docs group list` — show groups",
+        "`/docs group admin add <name> @user` — let someone manage one group",
+        "`/docs whitelist remove @user` — revoke all access (every group + group-admin roles)",
+        "`/docs whitelist remove channel` — revoke everyone in this channel",
+        "`/docs whitelist list` — show legacy whitelist entries",
         "`/docs admin add @user` — grant admin",
         "`/docs admin remove @user` — revoke admin",
         "`/docs admin list` — show admins",
-        "`/docs group add <name> @user` — add to an adaptive-content group",
-        "`/docs group add <name> channel` — add this channel to a group",
-        "`/docs group list` — show groups",
       ].join("\n"),
     });
   }
 
-  // handle "whitelist add/remove channel"
+  // whitelist add (user or channel) is deprecated — access goes through groups
+  if (group === "whitelist" && action === "add") {
+    return c.json({ response_type: "ephemeral", text: WHITELIST_ADD_DEPRECATED });
+  }
+
+  // handle "whitelist remove channel"
   if (group === "whitelist" && rest.trim().toLowerCase() === "channel") {
     const channelId = params.get("channel_id");
     if (!channelId) {
@@ -201,16 +302,11 @@ slack.post("/slack/command", async (c) => {
       const members = await getChannelMembers(channelId);
       let count = 0;
       for (const memberId of members) {
-        if (action === "add") {
-          if (addToWhitelist(memberId, userId)) count++;
-        } else {
-          if (removeFromWhitelist(memberId)) count++;
-        }
+        if (removeFromWhitelist(memberId)) count++;
       }
-      const verb = action === "add" ? "added" : "removed";
       return c.json({
         response_type: "ephemeral",
-        text: `${verb} ${count} user${count === 1 ? "" : "s"} (out of ${members.length} in this channel) ${action === "add" ? "to" : "from"} the whitelist.`,
+        text: `revoked access for ${count} user${count === 1 ? "" : "s"} (out of ${members.length} in this channel).`,
       });
     } catch (err) {
       console.error("failed to fetch channel members:", err);
@@ -229,20 +325,14 @@ slack.post("/slack/command", async (c) => {
     });
   }
 
-  // whitelist commands
-  if (group === "whitelist" && action === "add") {
-    const ok = addToWhitelist(targetId, userId);
-    return c.json({
-      response_type: "ephemeral",
-      text: ok ? `added <@${targetId}> to the whitelist.` : `<@${targetId}> is already whitelisted.`,
-    });
-  }
-
+  // whitelist commands (add is deprecated, handled above)
   if (group === "whitelist" && action === "remove") {
     const ok = removeFromWhitelist(targetId);
     return c.json({
       response_type: "ephemeral",
-      text: ok ? `removed <@${targetId}> from the whitelist.` : `<@${targetId}> wasn't on the whitelist.`,
+      text: ok
+        ? `revoked access for <@${targetId}> (removed from the whitelist, every group, and any group-admin roles).`
+        : `<@${targetId}> didn't have access.`,
     });
   }
 

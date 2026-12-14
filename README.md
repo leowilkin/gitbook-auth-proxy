@@ -1,16 +1,19 @@
 # gitbook-auth-proxy
 
-authenticated access proxy for gitbook using hack club auth + slack-managed whitelist.
+authenticated access proxy for gitbook using hack club auth + slack-managed groups.
 
 ## how it works
 
 1. user visits your gitbook site → gitbook redirects to `/login?location=...`
 2. service redirects to hack club auth oauth (requesting `openid slack_id`)
 3. user logs in → callback with auth code → exchange for tokens → get slack ID
-4. if slack ID is whitelisted → sign gitbook JWT → redirect back to gitbook
+4. if the slack ID is in at least one group (or has a legacy whitelist entry) →
+   sign gitbook JWT → redirect back to gitbook
 5. if not → show "access denied" page
 
-admins manage the whitelist via a slack slash command (`/docs`).
+admins manage groups via a slack slash command (`/docs`) or the bot's home tab.
+global admins can also make someone a **group admin**, who can add and remove
+members of that one group only.
 
 ## signing out
 
@@ -85,30 +88,54 @@ set `SEED_ADMIN_SLACK_ID` to your slack user ID for initial bootstrap — this c
 
 ## slash commands
 
-all commands require admin access:
+**who can run what:** global admins can run everything. group admins can run the
+`group add` / `group remove` / `group list` commands, and only for groups they admin.
 
-| command | description |
-|---|---|
-| `/docs whitelist add @user` | grant access to the gitbook site |
-| `/docs whitelist remove @user` | revoke access |
-| `/docs whitelist list` | show all whitelisted users |
-| `/docs admin add @user` | grant admin privileges |
-| `/docs admin remove @user` | revoke admin privileges |
-| `/docs admin list` | show all admins |
-| `/docs group add <name> @user` | add a user to an adaptive-content group |
-| `/docs group add <name> channel` | add everyone in this channel to a group |
-| `/docs group remove <name> @user` | remove a user from a group |
-| `/docs group remove <name> channel` | remove everyone in this channel from a group |
-| `/docs group list` | show all groups and member counts |
-| `/docs group list <name>` | show members of a group |
+| command | who | description |
+|---|---|---|
+| `/docs group add <name> @user` | admin, group admin | add a user to a group (grants site access) |
+| `/docs group add <name> channel` | admin, group admin | add everyone in this channel to a group |
+| `/docs group remove <name> @user` | admin, group admin | remove a user from a group |
+| `/docs group remove <name> channel` | admin, group admin | remove everyone in this channel from a group |
+| `/docs group list` | admin, group admin | show groups and member counts (group admins see only theirs) |
+| `/docs group list <name>` | admin, group admin | show members of a group |
+| `/docs group admin add <name> @user` | admin | make someone an admin of one group |
+| `/docs group admin remove <name> @user` | admin | remove a group admin |
+| `/docs group admin list <name>` | admin | show a group's admins |
+| `/docs admin add @user` | admin | grant global admin privileges |
+| `/docs admin remove @user` | admin | revoke global admin privileges |
+| `/docs admin list` | admin | show all global admins |
+| `/docs whitelist remove @user` | admin | revoke all access (whitelist entry, every group, and any group-admin rights) |
+| `/docs whitelist remove channel` | admin | revoke access for everyone in this channel |
+| `/docs whitelist list` | admin | show legacy whitelist entries |
+
+### access is by group only
+
+`/docs whitelist add` is **deprecated**: it now replies with a pointer to
+`/docs group add`. site access comes from group membership, so removing someone
+from their last group takes their access away. existing whitelist entries still
+grant access until an admin removes them with `/docs whitelist remove`.
+
+group membership used to write a whitelist entry too. on boot, the service drops
+whitelist entries for anyone who's in a group (they still get in through the
+group), so the only entries left are for people who aren't in any group.
+
+### group admins
+
+a group admin can add and remove members of their group, and nothing else. they
+can't rename or delete the group, touch other groups, or make other admins. a
+person can admin several groups. being a group admin doesn't make you a member of
+the group. add them as a member too if they should see its content.
 
 ## app home (interactive UI)
 
 admins can manage everything from the bot's **Home tab** in slack instead of typing
-slash commands — it shows the whitelist count, admins, and groups, with buttons that
-open pickers to manage them. you can create, rename (with a description), and delete
-groups, and add/remove members via dropdown — all without leaving slack. non-admins
-see a read-only summary.
+slash commands. it shows admins and groups, with buttons that open pickers to manage
+them. you can create, rename (with a description), and delete groups, add/remove
+members, and add/remove group admins via dropdown, all without leaving slack.
+
+group admins see only the groups they manage, with their members and add/remove
+member buttons. everyone else sees a read-only summary.
 
 to enable it in your slack app config (https://api.slack.com/apps):
 
@@ -136,8 +163,7 @@ a boolean claim. group `fulltime` → `visitor.claims.fulltime == true`.
 setup:
 
 1. create a group and add members, e.g. `/docs group add fulltime channel` while in
-   your `#hq-fulltime` channel (members must also be whitelisted to access the site
-   at all).
+   your `#hq-fulltime` channel (being in a group is what grants site access).
 2. in gitbook → **Settings → Audience**, enable adaptive content and define a boolean
    claim per group name you use (e.g. `fulltime`, `finance`).
 3. on the section/page, set visibility to a condition like
